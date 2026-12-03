@@ -71,7 +71,9 @@ const server = createServer(async (request, response) => {
       return
     }
     if (request.method === 'GET' || request.method === 'HEAD') {
-      await sendStatic(url.pathname === '/' ? '/index.html' : url.pathname, response)
+      const contractorPage = url.pathname === '/cultivated-shelter' || url.pathname === '/cultivated-shelter/'
+      const staticPath = contractorPage ? '/cultivated-shelter/index.html' : url.pathname === '/' ? '/index.html' : url.pathname
+      await sendStatic(staticPath, response)
       return
     }
     response.writeHead(404, { 'content-type': 'application/json' })

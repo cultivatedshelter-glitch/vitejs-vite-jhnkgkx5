@@ -9,6 +9,44 @@ This file records changing operational truth. Permanent doctrine lives in
 `docs/phase-1-executable-spec.md` are historical contracts unless a task
 explicitly invokes one.
 
+## Cultivated Shelter isolated preview — 2026-12-03
+
+PREVIEW ONLY; no production deployment authorized. An isolated release branch
+`release/cultivated-shelter-preview` starts at verified production revision
+`9b18ad8df76167e494fe7c47e92f110bbef3e186` in this original repository, not
+the unfinished `shelter-prep-private` commercial candidate.
+
+Runtime changes are limited to `public/cultivated-shelter/index.html` and exact
+GET/HEAD route dispatch in `scripts/phase1-processing-server.mjs`. Existing
+frontend build files are byte-identical to the clean production baseline.
+The locked build, all 107 baseline regressions, Python roof self-test, kit
+route harness, and actual built-server comparison pass. Anonymous report and
+PDF-access requests remain 401. Browser checks at desktop, 390 x 844 and
+320-pixel width pass without horizontal overflow; both embedded photos load.
+The SMS and mailto destinations match the confirmed contacts. Native phone/mail
+handoff and message delivery were not exercised; no message was sent.
+
+The Oregon CCB official lookup confirms Cultivated Shelter LLC, active license
+235357, Residential General Contractor, phone 503-740-4006, expiring 2027-05-20.
+The owner explicitly confirmed control of both contact destinations, public
+photo permission and the care-home experience statement in this chat.
+
+Railway remains on deployment `e65a0f07-149a-4a95-b608-95868d5fe8fe` with no
+staged configuration changes; production health is OK. No infrastructure,
+authentication, database, payment, provider, subscription or expense changes.
+No contractor inquiry records or customer data sharing were added. Shelter
+Prep remains a separate software product and its purchase does not require
+hiring Cultivated Shelter. Existing commercial remediation remains separate.
+
+Before publication, obtain explicit approval of the exact release artifact,
+complete owner phone/mail composer handoff checks, coordinate one deployment
+window with remediation, and re-read Railway's current deployment/source and
+pending changes. Stop and rebuild/retest against the new production baseline
+if it has changed. Never promote the commercial candidate as this release.
+Rollback target is the existing Railway deployment above. Detailed checks,
+artifact hashes and publishing commands are in the sibling release-evidence
+folder produced by this task; no production command was executed.
+
 ## Repository
 
 - Current branch: `shelter-prep-phase1-dev`
