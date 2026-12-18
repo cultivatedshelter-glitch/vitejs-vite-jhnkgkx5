@@ -1,237 +1,128 @@
 #!/usr/bin/env node
-
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { extname, join, relative } from 'node:path'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
+import { basename, extname, join, relative, resolve, sep } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
 const root = process.cwd()
-const allowedExtensions = new Set(['.js', '.jsx', '.ts', '.tsx', '.json', '.md', '.css', '.html', '.sql'])
-const ignoredDirs = new Set(['.git', 'node_modules', 'dist', 'dist-ssr', 'coverage', '.vite'])
+const sourceExtensions = new Set(['.js','.jsx','.ts','.tsx','.mjs','.cjs','.mts','.cts','.json','.md','.css','.html','.sql','.py','.yml','.yaml','.toml','.sh','.txt','.xml','.ini','.conf','.properties','.pem','.key'])
 const findings = []
-
-function addFinding(level, file, message, detail = '') {
-  findings.push({ level, file, message, detail })
+const add = (level, file, message) => findings.push({ level, file, message })
+const display = value => value.replace(/[\u0000-\u001f\u007f]/g, '?')
+const lineAt = (text, index) => text.slice(0, index).split('\n').length
+const reportMatch = (level, file, text, pattern, label) => {
+  for (const match of text.matchAll(pattern)) add(level, `${file}:${lineAt(text, match.index)}`, label)
 }
 
-function walk(dir, files = []) {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (ignoredDirs.has(entry.name)) continue
-
-    const fullPath = join(dir, entry.name)
-    if (entry.isDirectory()) {
-      walk(fullPath, files)
-      continue
-    }
-
-    const ext = extname(entry.name)
-    if (allowedExtensions.has(ext) || entry.name.startsWith('.env')) {
-      files.push(fullPath)
-    }
+// Only inspect version-controlled files. Never read untracked local credentials,
+// ignored artifacts, or symbolic links. No matching text is emitted.
+function trackedFiles() {
+  const result = spawnSync('git', ['ls-files', '-z', '--cached'], { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+  if (result.error || result.status !== 0) {
+    add('error', 'git', 'Tracked-file inventory unavailable; source scan incomplete.')
+    return []
   }
-
-  return files
+  return [...new Set(result.stdout.split('\0').filter(Boolean))]
 }
 
-function read(path) {
-  return readFileSync(path, 'utf8')
+function envTemplate(name) { return /^\.env\.(example|sample|template)$/i.test(name) }
+function isRelevant(file) {
+  const name = basename(file)
+  return sourceExtensions.has(extname(name).toLowerCase()) || /^\.env(?:\.|$)/i.test(name) || ['.npmrc','.pypirc','.gitignore','Dockerfile','Makefile'].includes(name)
 }
-
-function relativeFile(path) {
-  return relative(root, path) || path
+function trackedText(file) {
+  const full = resolve(root, file)
+  if (!full.startsWith(root + sep)) { add('error', file, 'Unsafe tracked path; not read.'); return null }
+  try {
+    // Reject symlink components as well as the final file.
+    let cursor = root
+    for (const part of relative(root, full).split(sep)) {
+      cursor = join(cursor, part)
+      const meta = lstatSync(cursor)
+      if (meta.isSymbolicLink()) { add('error', file, 'Tracked source symlink not inspected; review required.'); return null }
+    }
+    const meta = lstatSync(full)
+    if (!meta.isFile() || meta.size > 4 * 1024 * 1024) { add('error', file, 'Tracked source is not a small regular file; scan incomplete.'); return null }
+    const contents = readFileSync(full, 'utf8')
+    if (contents.includes('\0')) { add('error', file, 'Binary content in tracked source; scan incomplete.'); return null }
+    return contents
+  } catch { add('error', file, 'Tracked source could not be read; scan incomplete.'); return null }
 }
-
-function lineNumber(content, index) {
-  return content.slice(0, index).split('\n').length
-}
-
-function scanSecrets(files) {
-  const secretPatterns = [
-    {
-      label: 'Supabase service role key',
-      pattern: /(?:SUPABASE_SERVICE_ROLE_KEY|service_role)/gi,
-      level: 'error',
-    },
-    {
-      label: 'Hard-coded agent key',
-      pattern: /(AGENT_API_KEY|x-agent-key)\s*[:=]\s*['"][^'"]{4,}['"]/gi,
-      level: 'error',
-    },
-    {
-      label: 'Private key material',
-      pattern: /-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/g,
-      level: 'error',
-    },
-    {
-      label: 'Live env value committed',
-      pattern: /^VITE_[A-Z0-9_]+=((?!your-|change-me|$).{8,})$/gim,
-      level: 'warn',
-    },
+function scanFile(file, text) {
+  const name = basename(file)
+  if (/^\.env(?:\.|$)/i.test(name) && !envTemplate(name)) {
+    add('error', file, 'Non-template environment file is tracked; remove it from version control and review exposure privately.')
+  }
+  if (/\.(pem|key)$/i.test(name)) add('warn', file, 'Tracked key/certificate file; confirm it contains public material only.')
+  const patterns = [
+    [/-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/g, 'Private key marker'],
+    [/\b(?:ghp_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9]{30,255}\b/g, 'GitHub credential-shaped value'],
+    [/\bgithub_pat_[A-Za-z0-9_]{30,255}\b/g, 'GitHub credential-shaped value'],
+    [/\b(?:sk_live_|rk_live_)[A-Za-z0-9]{16,255}\b/g, 'Live payment credential-shaped value'],
+    [/\bsb_secret_[A-Za-z0-9_-]{16,255}\b/g, 'Supabase secret credential-shaped value'],
+    [/\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,255}\b/g, 'API credential-shaped value'],
+    [/\b(?:AGENT_API_KEY|OPENAI_API_KEY|SUPABASE_SERVICE_ROLE_KEY|STRIPE_SECRET_KEY|STRIPE_WEBHOOK_SECRET|x-agent-key)\s*['"]?\s*[:=]\s*['"][^'"\r\n]{8,}['"]/gi, 'Credential-like literal assignment; review privately'],
   ]
-
-  for (const file of files) {
-    const rel = relativeFile(file)
-    if (rel === '.env') {
-      addFinding('warn', rel, 'Local .env file is present in the workspace.', 'Keep it ignored and never commit it.')
-      continue
-    }
-
-    const content = read(file)
-    for (const { label, pattern, level } of secretPatterns) {
-      for (const match of content.matchAll(pattern)) {
-        const line = lineNumber(content, match.index || 0)
-        if (rel === '.env.example' && level === 'warn') continue
-        addFinding(level, `${rel}:${line}`, label, 'Move secrets to Supabase/Railway server-side env vars.')
-      }
-    }
+  for (const [pattern,label] of patterns) reportMatch('error', file, text, pattern, label)
+  // Legacy Supabase signed JWTs: identify the service-role claim without logging JWTs.
+  for (const match of text.matchAll(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g)) {
+    try {
+      const claims = JSON.parse(Buffer.from(match[0].split('.')[1], 'base64url').toString('utf8'))
+      if (claims.role === 'service_role') add('error', `${file}:${lineAt(text,match.index)}`, 'Service-role credential-shaped value')
+    } catch { /* malformed/non-JWT values are not classified by this rule */ }
+  }
+  if (/^src\//.test(file)) {
+    // Browser imports of server credentials are suspicious even without a literal.
+    reportMatch('error', file, text, /\b(?:SUPABASE_SERVICE_ROLE_KEY|OPENAI_API_KEY|STRIPE_SECRET_KEY|STRIPE_WEBHOOK_SECRET)\b/g, 'Server-only credential reference in browser source')
+    for (const [pattern,label] of [[/dangerouslySetInnerHTML/g,'Raw HTML rendering requires review'],[/\binnerHTML\s*=/g,'Direct HTML assignment requires review'],[/\beval\s*\(|new Function\s*\(/g,'Dynamic code execution requires review'],[/localStorage\.(?:setItem|getItem)/g,'Browser storage access requires review']]) reportMatch('warn', file, text, pattern,label)
+  }
+  if (!/\.(md|txt)$/i.test(file)) reportMatch('error', file, text, /\bVITE_[A-Z0-9_]*(?:SERVICE_ROLE|SECRET|PRIVATE_KEY|OPENAI_API_KEY|STRIPE_API_KEY)[A-Z0-9_]*\b/g, 'Potential server-only credential exposed through public Vite configuration')
+  if (/^supabase\/functions\//.test(file) && /\.[cm]?[jt]sx?$/.test(file)) {
+    if (/["']Access-Control-Allow-Origin["']\s*:\s*["']\*["']/i.test(text)) add('warn',file,'Wildcard CORS requires review.')
+    if (!/authorization/i.test(text)) add('warn',file,'No local authorization reference; confirm shared or intentional public boundary.')
   }
 }
-
-function scanBrowserRisk(files) {
-  for (const file of files) {
-    const rel = relativeFile(file)
-    if (!rel.startsWith('src/')) continue
-
-    const content = read(file)
-    const checks = [
-      {
-        pattern: /dangerouslySetInnerHTML/g,
-        message: 'Raw HTML rendering found.',
-        detail: 'Sanitize content before rendering HTML in React.',
-      },
-      {
-        pattern: /\binnerHTML\s*=/g,
-        message: 'Direct innerHTML assignment found.',
-        detail: 'Prefer React rendering or sanitized HTML.',
-      },
-      {
-        pattern: /\beval\s*\(|new Function\s*\(/g,
-        message: 'Dynamic code execution found.',
-        detail: 'Avoid eval/new Function in app code.',
-      },
-      {
-        pattern: /localStorage\.(?:setItem|getItem)/g,
-        message: 'Browser storage use found.',
-        detail: 'Do not store secrets, access tokens, or sensitive lead data in localStorage.',
-      },
-    ]
-
-    for (const check of checks) {
-      for (const match of content.matchAll(check.pattern)) {
-        addFinding('warn', `${rel}:${lineNumber(content, match.index || 0)}`, check.message, check.detail)
-      }
-    }
+function run(label, command, args) {
+  const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', timeout: 5 * 60 * 1000, maxBuffer: 16 * 1024 * 1024, shell: false })
+  if (result.error || result.status !== 0) add('error',label,'Check failed or could not complete; inspect privately. Raw subprocess output suppressed.')
+  else console.log(`${label}: passed`)
+}
+function audit() {
+  const result = spawnSync('npm', ['audit','--audit-level=high','--json'], { cwd: root, encoding: 'utf8', timeout: 120000, maxBuffer: 16 * 1024 * 1024 })
+  let counts
+  try { counts = JSON.parse(result.stdout).metadata.vulnerabilities } catch { /* invalid audit response */ }
+  if (result.error || !counts || !Number.isFinite(counts.high) || !Number.isFinite(counts.critical)) {
+    add('error','npm audit','Dependency audit unavailable; no pass may be inferred.'); return
   }
+  if (result.status !== 0 || counts.high > 0 || counts.critical > 0) add('error','npm audit',`Audit requires review: ${counts.high} high, ${counts.critical} critical findings (or nonzero exit).`)
+  else console.log('npm audit: no high or critical dependency findings reported')
 }
 
-function scanSupabaseFunctions(files) {
-  for (const file of files) {
-    const rel = relativeFile(file)
-    if (!rel.startsWith('supabase/functions/')) continue
-
-    const content = read(file)
-    if (content.includes("'Access-Control-Allow-Origin': '*'") || content.includes('"Access-Control-Allow-Origin": "*"')) {
-      addFinding(
-        'warn',
-        rel,
-        'Supabase Edge Function allows every origin.',
-        'Restrict CORS with an allowlist before production.'
-      )
-    }
-
-    if (!/authorization/i.test(content)) {
-      addFinding(
-        'warn',
-        rel,
-        'No authorization handling found in Edge Function.',
-        'Confirm the function is intentionally public or verify the Supabase user token.'
-      )
-    }
-  }
+const files = trackedFiles()
+if (!files.includes('package-lock.json')) add('error','package-lock.json','No tracked lockfile; dependency audit not reproducible.')
+if (!files.includes('.gitignore')) add('error','.gitignore','No tracked ignore file; verify local credentials are excluded.')
+else {
+  const ignored = spawnSync('git',['check-ignore','--','.env','.env.local','.env.production'],{cwd:root,encoding:'utf8'})
+  const values = new Set((ignored.stdout || '').split(/\r?\n/))
+  if (['.env','.env.local','.env.production'].some(name=>!values.has(name) && !files.includes(name))) add('error','.gitignore','Credential environment file ignore coverage is incomplete.')
+}
+if (!files.some(file => basename(file) === '.env.example')) add('warn','.env.example','No tracked environment example; document nonsecret settings.')
+for (const file of files) if (isRelevant(file)) {
+  const text = trackedText(file)
+  if (text !== null) scanFile(file,text)
 }
 
-function checkProjectHygiene() {
-  const gitignore = existsSync(join(root, '.gitignore')) ? read(join(root, '.gitignore')) : ''
-  if (!gitignore.includes('.env')) {
-    addFinding('error', '.gitignore', '.env files are not ignored.', 'Add .env and .env.* while keeping .env.example.')
+// The static pass runs before installation/execution in CI; the full command
+// also runs the existing build/typecheck, regression suite, and dependency audit.
+if (!process.argv.includes('--scan-only')) {
+  if (!existsSync(join(root,'node_modules'))) add('error','dependencies','Dependencies are not installed; build and tests cannot pass.')
+  else {
+    run('Build and typecheck','npm',['run','build'])
+    run('Regression tests','npm',['test'])
   }
-
-  if (!existsSync(join(root, '.env.example'))) {
-    addFinding('warn', '.env.example', 'No env example file found.', 'Document required non-secret configuration for setup.')
-  }
-
-  if (!existsSync(join(root, 'package-lock.json'))) {
-    addFinding('warn', 'package-lock.json', 'No lockfile found.', 'Commit a lockfile so dependency security checks are repeatable.')
-  }
+  audit()
 }
-
-function runCommand(label, command, args) {
-  const result = spawnSync(command, args, { cwd: root, encoding: 'utf8', shell: false })
-  if (result.error) {
-    addFinding('warn', label, `${label} could not run.`, result.error.message)
-    return
-  }
-
-  if (result.status !== 0) {
-    addFinding('error', label, `${label} failed.`, (result.stderr || result.stdout).trim().slice(0, 600))
-  }
-}
-
-function runLocalBin(label, binName, args) {
-  const binPath = join(root, 'node_modules', '.bin', binName)
-  if (!existsSync(binPath)) {
-    addFinding('warn', label, `${label} could not run.`, `Missing ${binPath}. Run npm install first.`)
-    return
-  }
-
-  const result = spawnSync(process.execPath, [binPath, ...args], { cwd: root, encoding: 'utf8', shell: false })
-  if (result.status !== 0) {
-    addFinding('error', label, `${label} failed.`, (result.stderr || result.stdout).trim().slice(0, 600))
-  }
-}
-
-function runAuditIfAvailable() {
-  const result = spawnSync('npm', ['audit', '--audit-level=high'], {
-    cwd: root,
-    encoding: 'utf8',
-    shell: false,
-  })
-
-  if (result.error) {
-    addFinding('warn', 'npm audit', 'Dependency audit could not run.', result.error.message)
-    return
-  }
-
-  if (result.status !== 0) {
-    const output = (result.stdout || result.stderr).trim()
-    addFinding('error', 'npm audit', 'High-severity dependency audit failed.', output.slice(0, 700))
-  }
-}
-
-const files = walk(root)
-
-checkProjectHygiene()
-scanSecrets(files)
-scanBrowserRisk(files)
-scanSupabaseFunctions(files)
-runLocalBin('TypeScript check', 'tsc', [])
-runLocalBin('Vite build', 'vite', ['build'])
-runAuditIfAvailable()
-
-const errorCount = findings.filter((finding) => finding.level === 'error').length
-const warnCount = findings.filter((finding) => finding.level === 'warn').length
-
-console.log('\nSecurity agent report')
-console.log('=====================')
-
-if (findings.length === 0) {
-  console.log('No issues found.')
-} else {
-  for (const finding of findings) {
-    console.log(`\n[${finding.level.toUpperCase()}] ${finding.file}`)
-    console.log(`- ${finding.message}`)
-    if (finding.detail) console.log(`- ${finding.detail}`)
-  }
-}
-
-console.log(`\nSummary: ${errorCount} error(s), ${warnCount} warning(s).`)
-process.exit(errorCount > 0 ? 1 : 0)
+for (const finding of findings) console.log(`[${finding.level.toUpperCase()}] ${display(finding.file)}: ${finding.message}`)
+const errors = findings.filter(f=>f.level==='error').length
+const warnings = findings.filter(f=>f.level==='warn').length
+console.log(`Security check: ${errors} error(s), ${warnings} warning(s).`)
+process.exitCode = errors ? 1 : 0
